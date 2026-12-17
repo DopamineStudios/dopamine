@@ -49,6 +49,9 @@ class DatabaseManager:
         await self.conn.execute("PRAGMA foreign_keys = ON;")
         await self.conn.commit()
 
+        # Pull from cloud to treat cloud as the source of truth
+        await self.pull()
+
     async def ensure_schema(self):
         schema_sql = """
             -- moderation.py tables (collision renames applied)
@@ -657,6 +660,15 @@ class DatabaseManager:
         await self.wait_ready()
         yield AsyncConnectionProxy(self)
 
+    async def pull(self) -> bool:
+        """Safely pulls remote DB changes from Turso Cloud (treating cloud as source of truth) with a non-blocking 10s network timeout."""
+        if self.conn and hasattr(self.conn, "pull"):
+            try:
+                return await asyncio.wait_for(self.conn.pull(), timeout=10.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        return False
+
     async def push(self):
         """Safely pushes local DB commits to Turso Cloud with a non-blocking 10s network timeout."""
         if self.conn and hasattr(self.conn, "push"):
@@ -666,10 +678,11 @@ class DatabaseManager:
                 pass
 
     async def start_periodic_sync(self, interval: float = 300.0):
-        """Background loop pushing committed changes periodically."""
+        """Background loop pulling remote changes (cloud source of truth) and pushing local changes periodically."""
         while True:
             try:
                 await asyncio.sleep(interval)
+                await self.pull()
                 await self.push()
             except asyncio.CancelledError:
                 break
