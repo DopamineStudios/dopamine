@@ -65,8 +65,16 @@ DEVELOPMENT_MARKERS = (
 NUMBERED_COPY_PATTERN = re.compile(r"\(\d+\)")
 
 IMAGE_EXTENSIONS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
-    ".tif", ".tiff", ".svg", ".ico",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".svg",
+    ".ico",
 }
 
 OUTPUT_WIDTH = 80
@@ -80,6 +88,7 @@ VERY_LARGE_PROJECT_WARNING_THRESHOLD = 500
 # =============================================================================
 project_root: Path | None = None
 directory_size_cache: dict[Path, int] = {}
+
 
 # =============================================================================
 # Utility Functions
@@ -169,24 +178,48 @@ def confirm_large_project(root: Path) -> bool:
     else:
         return True
 
-    if file_count >= LARGE_PROJECT_CONFIRMATION_THRESHOLD:    
+    if file_count >= LARGE_PROJECT_CONFIRMATION_THRESHOLD:
         response = input("Continue? [y/n]: ").strip().lower()
         return response in {"y", "yes", "yeah", "pls", "please"}
     else:
         return True
+
 
 # =============================================================================
 # HTML Assessment Functions
 # =============================================================================
 
 HTML_VOID_TAGS = {
-    "area", "base", "br", "col", "embed", "hr", "img", "input",
-    "link", "meta", "param", "source", "track", "wbr",
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
 }
 
 HTML_OPTIONAL_END_TAGS = {
-    "colgroup", "dd", "dt", "li", "optgroup", "option", "p",
-    "tbody", "td", "tfoot", "th", "thead", "tr",
+    "colgroup",
+    "dd",
+    "dt",
+    "li",
+    "optgroup",
+    "option",
+    "p",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
 }
 
 HTML_AUTO_CLOSE_RULES = {
@@ -194,10 +227,31 @@ HTML_AUTO_CLOSE_RULES = {
     "dt": {"dt", "dd"},
     "dd": {"dt", "dd"},
     "p": {
-        "address", "article", "aside", "blockquote", "div", "dl",
-        "fieldset", "footer", "form", "h1", "h2", "h3", "h4",
-        "h5", "h6", "header", "hr", "menu", "nav", "ol", "p",
-        "pre", "section", "table", "ul",
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "div",
+        "dl",
+        "fieldset",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "ul",
     },
     "option": {"option", "optgroup"},
     "optgroup": {"optgroup"},
@@ -251,10 +305,7 @@ class HTMLCompletenessParser(HTMLParser):
     ) -> None:
         """Inspect an opening tag and update completeness state."""
         tag = tag.lower()
-        attributes = {
-            name.lower(): (value or "")
-            for name, value in attrs
-        }
+        attributes = {name.lower(): (value or "") for name, value in attrs}
         line_number, _ = self.getpos()
 
         self._auto_close_optional_tag(tag)
@@ -309,7 +360,8 @@ class HTMLCompletenessParser(HTMLParser):
 
             if href and (
                 "icon" in rel_tokens
-                or rel_value in {
+                or rel_value
+                in {
                     "shortcut icon",
                     "apple-touch-icon",
                     "mask-icon",
@@ -329,11 +381,7 @@ class HTMLCompletenessParser(HTMLParser):
         self.handle_starttag(tag, attrs)
         tag = tag.lower()
 
-        if (
-            tag not in HTML_VOID_TAGS
-            and self.open_tags
-            and self.open_tags[-1][0] == tag
-        ):
+        if tag not in HTML_VOID_TAGS and self.open_tags and self.open_tags[-1][0] == tag:
             self.open_tags.pop()
 
     def handle_endtag(self, tag: str) -> None:
@@ -364,7 +412,7 @@ class HTMLCompletenessParser(HTMLParser):
             )
             return
 
-        for open_tag, opening_line in self.open_tags[matching_index + 1:]:
+        for open_tag, opening_line in self.open_tags[matching_index + 1 :]:
             if open_tag in HTML_OPTIONAL_END_TAGS:
                 continue
 
@@ -413,11 +461,7 @@ class HTMLCompletenessParser(HTMLParser):
     @property
     def title_text(self) -> str:
         """Return normalized title text."""
-        return " ".join(
-            part.strip()
-            for part in self.title_parts
-            if part.strip()
-        )
+        return " ".join(part.strip() for part in self.title_parts if part.strip())
 
 
 def discover_html_files(root: Path) -> list[Path]:
@@ -515,10 +559,7 @@ def build_html_issues(
     if not parser.has_viewport:
         issues.append((0, "—", "Missing viewport metadata"))
 
-    if not (
-        parser.has_embedded_style
-        or parser.has_linked_stylesheet
-    ):
+    if not (parser.has_embedded_style or parser.has_linked_stylesheet):
         issues.append((0, "—", "Missing embedded style or linked stylesheet"))
 
     if not parser.og_title:
@@ -550,16 +591,7 @@ def print_html_file_summary(
     parser: HTMLCompletenessParser,
 ) -> None:
     """Print one checklist row with the file path on the right."""
-    headers = (
-        f"{'HTML':^6} "
-        f"{'</>':^5} "
-        f"{'📱':^5} "
-        f"{'CSS':^9} "
-        f"{'OG':^5} "
-        f"{'OG🖼️':^6} "
-        f"{'⭐':^5}  "
-        "File"
-    )
+    headers = f"{'HTML':^6} {'</>':^5} {'📱':^5} {'CSS':^9} {'OG':^5} {'OG🖼️':^6} {'⭐':^5}  File"
     values = (
         f"{'✓' if html_category_passes(parser) else '—':^6} "
         f"{'✓' if not parser.tag_issues else '!':^5} "
@@ -628,10 +660,7 @@ def html_completeness(root: Path) -> None:
             print("  ✓ No completeness issues found.")
 
     print()
-    print(
-        f"{len(html_files):,} HTML "
-        f"{'file' if len(html_files) == 1 else 'files'} scanned."
-    )
+    print(f"{len(html_files):,} HTML {'file' if len(html_files) == 1 else 'files'} scanned.")
     print(f"{clean_files:,} passed without issues.")
     print(f"{files_with_findings:,} had issues or recommendations.")
 
@@ -771,8 +800,7 @@ def print_python_loc_report(root: Path) -> None:
     source_files, blank_files = discover_python_files(root)
 
     results: list[tuple[Path, int]] = [
-        (path, count_python_code_lines(path))
-        for path in source_files
+        (path, count_python_code_lines(path)) for path in source_files
     ]
 
     total_lines = sum(count for _, count in results)
@@ -795,10 +823,7 @@ def print_python_loc_report(root: Path) -> None:
     source_word = "file" if len(results) == 1 else "files"
     line_word = "line" if total_lines == 1 else "lines"
 
-    print(
-        f"{len(results):,} source {source_word} "
-        f"totalling {total_lines:,} {line_word} of code."
-    )
+    print(f"{len(results):,} source {source_word} totalling {total_lines:,} {line_word} of code.")
 
     blank_word = "file" if len(blank_files) == 1 else "files"
     print(f"{len(blank_files):,} blank {blank_word} found.")
@@ -806,6 +831,8 @@ def print_python_loc_report(root: Path) -> None:
     if blank_files:
         for path in blank_files:
             print(f"  {path.relative_to(root).as_posix()}")
+
+
 # =============================================================================
 # PYTHON: Explore Code Structure Functions
 # =============================================================================
@@ -915,8 +942,7 @@ def explore_python_structure(root: Path) -> None:
             print()
             print(relative_path)
             print(
-                f"Could not explore due to syntax error on "
-                f"line {error.lineno or '?'}: {error.msg}"
+                f"Could not explore due to syntax error on line {error.lineno or '?'}: {error.msg}"
             )
             continue
         except OSError as error:
@@ -928,8 +954,7 @@ def explore_python_structure(root: Path) -> None:
         classes = [
             node
             for node in tree.body
-            if isinstance(node, ast.ClassDef)
-            and not node.name.startswith("_")
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_")
         ]
         functions = [
             node
@@ -946,10 +971,7 @@ def explore_python_structure(root: Path) -> None:
         )
 
         print()
-        print(
-            f"{'File':<42} {'Classes':>7} {'Functions':>9} "
-            f"{'Methods':>7} {'Main':>5}"
-        )
+        print(f"{'File':<42} {'Classes':>7} {'Functions':>9} {'Methods':>7} {'Main':>5}")
         print(
             f"{relative_path:<42} {len(classes):>7,} "
             f"{len(functions):>9,} {public_method_count:>7,} "
@@ -957,11 +979,7 @@ def explore_python_structure(root: Path) -> None:
         )
 
         for function_node in functions:
-            prefix = (
-                "async def"
-                if isinstance(function_node, ast.AsyncFunctionDef)
-                else "def"
-            )
+            prefix = "async def" if isinstance(function_node, ast.AsyncFunctionDef) else "def"
             print(f"{prefix} {format_function_signature(function_node)}")
 
         for class_node in classes:
@@ -977,15 +995,9 @@ def explore_python_structure(root: Path) -> None:
                 if class_item.name.startswith("_"):
                     continue
 
-                method_prefix = (
-                    "async"
-                    if isinstance(class_item, ast.AsyncFunctionDef)
-                    else "def"
-                )
-                print(
-                    f"  - {method_prefix} "
-                    f"{format_function_signature(class_item)}"
-                )
+                method_prefix = "async" if isinstance(class_item, ast.AsyncFunctionDef) else "def"
+                print(f"  - {method_prefix} {format_function_signature(class_item)}")
+
 
 # =============================================================================
 # PYTHON: Check Syntax Functions
@@ -1013,9 +1025,7 @@ def check_python_syntax(root: Path) -> None:
     print("Python Syntax Check")
     print("=" * 19)
     print(
-        f"{successful_files:,} "
-        f"{'file' if successful_files == 1 else 'files'} "
-        "parsed successfully."
+        f"{successful_files:,} {'file' if successful_files == 1 else 'files'} parsed successfully."
     )
 
     if syntax_errors:
@@ -1028,10 +1038,7 @@ def check_python_syntax(root: Path) -> None:
         for path, error in syntax_errors:
             relative_path = path.relative_to(root).as_posix()
             print()
-            print(
-                f"{relative_path}:{error.lineno or '?'}:"
-                f"{error.offset or '?'}"
-            )
+            print(f"{relative_path}:{error.lineno or '?'}:{error.offset or '?'}")
             print(f"  {error.msg}")
 
             if error.text:
@@ -1046,6 +1053,7 @@ def check_python_syntax(root: Path) -> None:
         for path, error_text in unreadable_files:
             relative_path = path.relative_to(root).as_posix()
             print(f"  {relative_path}: {error_text}")
+
 
 # =============================================================================
 # PYTHON: Find markers and disabled code Functions
@@ -1065,7 +1073,7 @@ def find_comment_markers(
 
     try:
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
-    except (IndentationError, tokenize.TokenError):
+    except IndentationError, tokenize.TokenError:
         return findings
 
     try:
@@ -1087,7 +1095,7 @@ def find_comment_markers(
                 )
             )
 
-    except (IndentationError, tokenize.TokenError):
+    except IndentationError, tokenize.TokenError:
         pass
 
     return findings
@@ -1110,9 +1118,7 @@ def find_python_markers(root: Path) -> None:
             continue
 
         # Development markers only count when they occur in actual comments.
-        for line_number, marker_name, marker_text in find_comment_markers(
-            source
-        ):
+        for line_number, marker_name, marker_text in find_comment_markers(source):
             findings.append(
                 (
                     relative_path,
@@ -1157,24 +1163,12 @@ def find_python_markers(root: Path) -> None:
         print("No development markers or disabled code found.")
         return
 
-    location_width = max(
-        len(f"{path}:{line_number}")
-        for path, line_number, _, _ in findings
-    )
-    marker_width = max(
-        len(marker)
-        for _, _, marker, _ in findings
-    )
+    location_width = max(len(f"{path}:{line_number}") for path, line_number, _, _ in findings)
+    marker_width = max(len(marker) for _, _, marker, _ in findings)
 
     for path, line_number, marker, marker_text in findings:
         location = f"{path}:{line_number}"
-        print(
-            f"{location:<{location_width}}  "
-            f"{marker:<{marker_width}}  "
-            f"{marker_text}"
-        )
-
-
+        print(f"{location:<{location_width}}  {marker:<{marker_width}}  {marker_text}")
 
 
 # =============================================================================
@@ -1185,9 +1179,16 @@ DISCORD_GROUP_DECORATORS = {"group", "hybrid_group"}
 DISCORD_LISTENER_DECORATORS = {"listener", "event"}
 DISCORD_UI_DECORATORS = {"button", "select"}
 DISCORD_UI_BASES = {
-    "discord.ui.Button", "discord.ui.DynamicItem", "discord.ui.Modal",
-    "discord.ui.Select", "discord.ui.View", "Button", "DynamicItem",
-    "Modal", "Select", "View",
+    "discord.ui.Button",
+    "discord.ui.DynamicItem",
+    "discord.ui.Modal",
+    "discord.ui.Select",
+    "discord.ui.View",
+    "Button",
+    "DynamicItem",
+    "Modal",
+    "Select",
+    "View",
 }
 
 
@@ -1317,7 +1318,9 @@ def find_beacon_groups(tree: ast.Module) -> dict[str, str]:
     """Return Beacon group variables mapped to their configured names."""
     groups: dict[str, str] = {}
     for node in tree.body:
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(
+            node.value, ast.Call
+        ):
             continue
         called = ast_name(node.value.func)
         if not (called.endswith(".Group") and "beacon" in called):
@@ -1428,8 +1431,10 @@ def discord_scan(root: Path) -> None:
             continue
 
         root_groups = {
-            "Slash commands": [], "Listeners": [],
-            "UI callbacks": [], "Scheduled loops": [],
+            "Slash commands": [],
+            "Listeners": [],
+            "UI callbacks": [],
+            "Scheduled loops": [],
         }
         class_results: list[tuple[str, dict[str, list[str]]]] = []
 
@@ -1439,8 +1444,10 @@ def discord_scan(root: Path) -> None:
                     root_groups[category].append(item)
             elif isinstance(node, ast.ClassDef):
                 groups = {
-                    "Slash commands": [], "Listeners": [],
-                    "UI callbacks": [], "Scheduled loops": [],
+                    "Slash commands": [],
+                    "Listeners": [],
+                    "UI callbacks": [],
+                    "Scheduled loops": [],
                 }
                 for child in node.body:
                     if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1454,7 +1461,11 @@ def discord_scan(root: Path) -> None:
                             groups[category].append(item)
                 if any(groups.values()):
                     bases = class_bases(node)
-                    label = f"class {node.name}({', '.join(bases)}):" if bases else f"class {node.name}():"
+                    label = (
+                        f"class {node.name}({', '.join(bases)}):"
+                        if bases
+                        else f"class {node.name}():"
+                    )
                     class_results.append((label, groups))
 
         beacon_groups = find_beacon_groups(tree)
@@ -1493,6 +1504,7 @@ def discord_scan(root: Path) -> None:
     else:
         print(f"\n>> {files_with_results:,} files with Discord interfaces found.")
 
+
 # =============================================================================
 # GENERAL: Project structure functions
 # =============================================================================
@@ -1520,11 +1532,7 @@ def append_right_aligned_size(
 ) -> str:
     """Append a size marker aligned to the configured output width."""
     formatted_size = format_file_size(size_bytes)
-    marker = (
-        f"[ {formatted_size} ]"
-        if directory
-        else f"( {formatted_size} )"
-    )
+    marker = f"[ {formatted_size} ]" if directory else f"( {formatted_size} )"
     padding = max(1, OUTPUT_WIDTH - len(label) - len(marker))
     return f"{label}{' ' * padding}{marker}"
 
@@ -1607,10 +1615,7 @@ def print_project_tree(
     directories, files, images = directory_contents(directory, root)
 
     # Directories are intentionally displayed before root or nested files.
-    display_entries: list[tuple[str, object]] = [
-        ("directory", path)
-        for path in directories
-    ]
+    display_entries: list[tuple[str, object]] = [("directory", path) for path in directories]
 
     if images:
         display_entries.append(("images", images))
@@ -1725,9 +1730,7 @@ def project_structure(root: Path) -> None:
 def prompt_for_project_directory() -> Path:
     """Ask for a directory, defaulting to the current working directory."""
     while True:
-        raw_value = input(
-            f"Project directory [{Path.cwd()}]: "
-        ).strip()
+        raw_value = input(f"Project directory [{Path.cwd()}]: ").strip()
 
         candidate = Path(raw_value).expanduser() if raw_value else Path.cwd()
 
@@ -1803,7 +1806,8 @@ def main() -> None:
             continue
 
         action(project_root)
-        took_action = True # disable this to loop the menu.
+        took_action = True  # disable this to loop the menu.
+
 
 def show_root() -> None:
     """Print the current working directory."""
@@ -1811,11 +1815,13 @@ def show_root() -> None:
     print(f"Project root: {project_root if project_root else Path.cwd()}")
     print()
 
+
 def say_hello() -> None:
     """Print a friendly greeting."""
     print("=" * 80)
     padding = 80 - len(CODECHECK_HI) - len(CODECHECK_VERSION)
     print(f"{CODECHECK_HI}{' ' * padding}{CODECHECK_VERSION}")
+
 
 if __name__ == "__main__":
     try:

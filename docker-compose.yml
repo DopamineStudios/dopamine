@@ -1,0 +1,9 @@
+services:
+  dopamine:
+    build: .
+    container_name: dopamine
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./databases:/app/databases
