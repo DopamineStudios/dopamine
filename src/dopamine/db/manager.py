@@ -3,43 +3,83 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("discord")
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
 
 class AsyncConnectionProxy:
     """Lightweight proxy yielding database operations within context blocks without holding locks."""
 
-    def __init__(self, db_manager):
+    def __init__(self, db_manager: DatabaseManager, conn: Any, in_transaction: bool = False):
         self.db_manager = db_manager
+        self.conn = conn
+        self.in_transaction = in_transaction
 
     async def execute(self, sql: str, params: tuple = ()) -> Any:
-        return await self.db_manager.execute(sql, params)
+        return await self.db_manager._execute_on_conn(
+            self.conn, sql, params, is_write=False, in_transaction=self.in_transaction
+        )
 
     async def executemany(self, sql: str, seq_of_params: list) -> int:
-        return await self.db_manager.executemany(sql, seq_of_params)
+        return await self.db_manager._execmany_on_conn(
+            self.conn, sql, seq_of_params, in_transaction=self.in_transaction
+        )
 
     async def commit(self):
-        await self.db_manager.commit()
+        await asyncio.to_thread(self.conn.commit)
 
 
 class DatabaseManager:
-    def __init__(self, db_path: str, sync_url: str | None = None, auth_token: str | None = None):
+    def __init__(
+        self,
+        db_path: str,
+        sync_url: str | None = None,
+        auth_token: str | None = None,
+        pool_size: int = 5,
+        bulk_concurrency: int = 1,
+    ):
         self.db_path = db_path
-        if not sync_url or not auth_token:
-            self.sync_url = None
-            self.auth_token = None
-        else:
-            self.sync_url = sync_url
-            self.auth_token = auth_token
-        self.conn = None
+        self.sync_url = sync_url if (sync_url and auth_token) else None
+        self.auth_token = auth_token if self.sync_url else None
+        self.pool_size = pool_size
+        self._pool: asyncio.Queue | None = None
         self._ready = asyncio.Event()
         self._lock = asyncio.Lock()
+        self._schema_lock = asyncio.Lock()
+        self._write_semaphore = asyncio.Semaphore(pool_size)
+        self._bulk_semaphore = asyncio.Semaphore(bulk_concurrency)
+        self.conflict_count = 0
+
+    def _open_conn(self):
+        import turso.lib_sync
+
+        if (
+            self.sync_url
+            and self.auth_token
+            and any(self.sync_url.startswith(s) for s in ("turso://", "http://", "https://"))
+        ):
+            try:
+                return turso.lib_sync.connect_sync(
+                    self.db_path,
+                    remote_url=self.sync_url,
+                    auth_token=self.auth_token,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to connect to remote sync URL (%s), falling back to local SQLite execution: %s",
+                    self.sync_url,
+                    exc,
+                )
+        return turso.connect(self.db_path)
 
     async def connect(self):
-        if self.conn is not None:
+        if self._pool is not None:
             return
 
         db_dir = os.path.dirname(self.db_path)
@@ -47,566 +87,129 @@ class DatabaseManager:
             os.makedirs(db_dir, exist_ok=True)
             logger.info("Created missing database directory: %s", db_dir)
 
-        logger.info("Connecting to database at %s with sync_url=%s", self.db_path, self.sync_url)
-
-        import turso
-        import turso.aio.sync
+        logger.info(
+            "Connecting to database at %s with sync_url=%s (pool_size=%d)",
+            self.db_path,
+            self.sync_url,
+            self.pool_size,
+        )
 
         async with self._lock:
+            if self._pool is not None:
+                return
 
-            def _connect():
-                if (
-                    self.sync_url
-                    and self.auth_token
-                    and (
-                        self.sync_url.startswith("libsql://")
-                        or self.sync_url.startswith("http://")
-                        or self.sync_url.startswith("https://")
-                    )
-                ):
-                    return turso.aio.sync.connect(
-                        self.db_path,
-                        remote_url=self.sync_url,
-                        auth_token=self.auth_token,
-                    )
-                else:
-                    return turso.connect(self.db_path)
+            self._pool = asyncio.Queue()
 
-            self.conn = await asyncio.to_thread(_connect)
-
-            def _pragmas():
-                cursor = self.conn.cursor()
-                cursor.execute("PRAGMA journal_mode = WAL;")
+            def _init_one_conn():
+                conn = self._open_conn()
+                cursor = conn.cursor()
+                res = cursor.execute("PRAGMA journal_mode = mvcc;").fetchall()
+                mode = (
+                    res[0]["journal_mode"]
+                    if res and isinstance(res[0], dict)
+                    else (res[0][0] if res else "")
+                )
+                if str(mode).lower() != "mvcc":
+                    logger.warning("Failed to enable MVCC journal mode, got: %s", mode)
                 cursor.execute("PRAGMA foreign_keys = ON;")
-                self.conn.commit()
+                conn.commit()
                 cursor.close()
+                return conn
 
-            await asyncio.to_thread(_pragmas)
-            await self.pull()
+            for _ in range(self.pool_size):
+                conn = await asyncio.to_thread(_init_one_conn)
+                await self._pool.put(conn)
+
+            # Pull remote changes using a pooled connection
+            conn = await self._pool.get()
+            try:
+                await self._pull_conn(conn)
+            finally:
+                await self._pool.put(conn)
+
+        await self.ensure_schema()
+
+    async def _pull_conn(self, conn) -> bool:
+        if self.sync_url and hasattr(conn, "pull"):
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(conn.pull), timeout=10.0)
+            except Exception as exc:
+                logger.warning("Database pull failed: %s", exc)
+        return False
+
+    async def _push_conn(self, conn):
+        if self.sync_url and hasattr(conn, "push"):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(conn.push), timeout=10.0)
+            except Exception as exc:
+                logger.warning("Database push failed: %s", exc)
+
+    async def execute_schema(self, sql: str) -> None:
+        """Execute DDL schema script safely without BEGIN CONCURRENT."""
+        async with self._schema_lock:
+
+            def _exec_schema():
+                conn = self._open_conn()
+                cursor = None
+                try:
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute("PRAGMA journal_mode = mvcc;")
+                    except Exception:
+                        pass
+
+                    if hasattr(conn, "executescript"):
+                        conn.executescript(sql)
+                    elif cursor and hasattr(cursor, "executescript"):
+                        cursor.executescript(sql)
+                    else:
+                        statements = [s.strip() for s in sql.split(";") if s.strip()]
+                        for stmt in statements:
+                            cursor.execute(stmt)
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    if cursor:
+                        try:
+                            cursor.close()
+                        except Exception:
+                            pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            await asyncio.to_thread(_exec_schema)
+
+            # Re-assert MVCC on pool connections or rebuild pool if pool exists
+            if self._pool is not None:
+                while not self._pool.empty():
+                    try:
+                        c = self._pool.get_nowait()
+                        await asyncio.to_thread(c.close)
+                    except Exception:
+                        pass
+                self._pool = asyncio.Queue()
+                for _ in range(self.pool_size):
+                    conn = await asyncio.to_thread(self._open_conn)
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute("PRAGMA journal_mode = mvcc;")
+                        cursor.execute("PRAGMA foreign_keys = ON;")
+                        conn.commit()
+                    finally:
+                        cursor.close()
+                    await self._pool.put(conn)
 
     async def ensure_schema(self):
-        schema_sql = """
-            CREATE TABLE IF NOT EXISTS moderation_users (
-                guild_id INTEGER,
-                user_id INTEGER,
-                points INTEGER DEFAULT 0,
-                last_punishment INTEGER,
-                last_decay INTEGER,
-                total_decayed INTEGER DEFAULT 0,
-                PRIMARY KEY (guild_id, user_id)
-            );
-            CREATE TABLE IF NOT EXISTS actions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                action_type TEXT,
-                duration INTEGER DEFAULT 0,
-                points INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS ban_schedule (
-                guild_id INTEGER,
-                user_id INTEGER,
-                unban_at INTEGER,
-                PRIMARY KEY (guild_id, user_id)
-            );
-            CREATE TABLE IF NOT EXISTS moderation_settings (
-                guild_id INTEGER PRIMARY KEY,
-                punishment_dm INTEGER DEFAULT 1,
-                punishment_log INTEGER DEFAULT 1,
-                decay_interval INTEGER DEFAULT 14,
-                rejoin_points INTEGER DEFAULT 4,
-                simple_mode INTEGER DEFAULT 1,
-                msg_report_enabled INTEGER DEFAULT 0,
-                msg_report_channel INTEGER,
-                msg_report_roles TEXT,
-                decay_log_enabled INTEGER DEFAULT 0,
-                show_medals INTEGER DEFAULT 1
-            );
-            CREATE TABLE IF NOT EXISTS infractions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                case_number INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                moderator_id INTEGER NOT NULL,
-                amount INTEGER NOT NULL,
-                reason TEXT,
-                punishment_type TEXT,
-                punishment_duration INTEGER DEFAULT 0,
-                points_after INTEGER NOT NULL,
-                created_at INTEGER NOT NULL,
-                UNIQUE (guild_id, case_number)
-            );
-            CREATE TABLE IF NOT EXISTS pending_punishments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                moderator_id INTEGER NOT NULL,
-                reason TEXT,
-                created_at INTEGER NOT NULL,
-                timeout_until INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_infractions_guild_user ON infractions(guild_id, user_id);
-            CREATE INDEX IF NOT EXISTS idx_infractions_guild_case ON infractions(guild_id, case_number);
-
-            CREATE TABLE IF NOT EXISTS discordphone_users (
-                id INTEGER PRIMARY KEY, reported INTEGER DEFAULT 0, created INTEGER DEFAULT 0, warned INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS discordphone_guilds (
-                id INTEGER PRIMARY KEY, reported INTEGER DEFAULT 0, created INTEGER DEFAULT 0, warned INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS discordphone_settings (
-                key TEXT PRIMARY KEY, value TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS selfpurge_guild_settings (
-                guild_id INTEGER PRIMARY KEY,
-                enabled INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS scheduled_purges (
-                guild_id INTEGER,
-                user_id INTEGER,
-                execute_at REAL,
-                PRIMARY KEY (guild_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS starboard_guild_settings (
-                guild_id INTEGER PRIMARY KEY,
-                star_threshold INTEGER DEFAULT 3,
-                starboard_channel_id INTEGER,
-                lfg_threshold INTEGER DEFAULT 4,
-                enabled INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS star_posts (
-                guild_id INTEGER NOT NULL,
-                source_message_id INTEGER NOT NULL,
-                status_message_id INTEGER NOT NULL,
-                forwarded_message_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, source_message_id)
-            );
-            CREATE TABLE IF NOT EXISTS star_votes (
-                guild_id INTEGER NOT NULL,
-                source_message_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, source_message_id, user_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_star_posts_status ON star_posts(status_message_id);
-            CREATE INDEX IF NOT EXISTS idx_star_posts_forwarded ON star_posts(forwarded_message_id);
-            CREATE INDEX IF NOT EXISTS idx_star_votes_user ON star_votes(guild_id, user_id);
-
-            CREATE TABLE IF NOT EXISTS skullboard_guild_settings (
-                guild_id INTEGER PRIMARY KEY,
-                skull_threshold INTEGER DEFAULT 3,
-                skullboard_channel_id INTEGER,
-                enabled INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS skull_posts (
-                guild_id INTEGER NOT NULL,
-                source_message_id INTEGER NOT NULL,
-                status_message_id INTEGER NOT NULL,
-                forwarded_message_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, source_message_id)
-            );
-            CREATE TABLE IF NOT EXISTS skull_votes (
-                guild_id INTEGER NOT NULL,
-                source_message_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, source_message_id, user_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_skull_posts_status ON skull_posts(status_message_id);
-            CREATE INDEX IF NOT EXISTS idx_skull_posts_forwarded ON skull_posts(forwarded_message_id);
-            CREATE INDEX IF NOT EXISTS idx_skull_votes_user ON skull_votes(guild_id, user_id);
-
-            CREATE TABLE IF NOT EXISTS welcome_settings (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER,
-                is_enabled INTEGER DEFAULT 0,
-                show_text INTEGER DEFAULT 1,
-                custom_message TEXT,
-                custom_line1 TEXT,
-                custom_line2 TEXT,
-                show_image INTEGER DEFAULT 1,
-                image_url TEXT,
-                local_image_path TEXT,
-                image_line1 TEXT,
-                image_line2 TEXT,
-                embed_color TEXT,
-                text_bg_opacity TEXT DEFAULT 'none',
-                text_border TEXT DEFAULT 'none'
-            );
-
-            CREATE TABLE IF NOT EXISTS voters (
-                user_id INTEGER PRIMARY KEY,
-                voted_at TIMESTAMP,
-                last_checked TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_voters_voted_at ON voters(voted_at);
-            CREATE INDEX IF NOT EXISTS idx_voters_last_checked ON voters(last_checked);
-
-            CREATE TABLE IF NOT EXISTS temp_messages (
-                message_id INTEGER PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                hidden_text TEXT NOT NULL,
-                timestamp REAL NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS sticky_panels (
-                guild_id INTEGER, panel_id INTEGER, title TEXT, description TEXT, footer TEXT,
-                image_url TEXT, embed_color TEXT, channel_id INTEGER, last_message_id INTEGER,
-                conversation_duration INTEGER DEFAULT 10, include_bots INTEGER DEFAULT 1,
-                response_type TEXT DEFAULT 'embed',
-                response_text TEXT,
-                embed_content TEXT,
-                embed_data TEXT,
-                conv_mode TEXT DEFAULT 'Dynamic',
-                PRIMARY KEY (guild_id, panel_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS slowmode_schedules (
-                id INTEGER PRIMARY KEY,
-                guild_id INTEGER,
-                channel_id INTEGER,
-                delay_seconds INTEGER,
-                start_min_utc INTEGER,
-                end_min_utc INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_slow_channel ON slowmode_schedules(channel_id);
-
-            CREATE TABLE IF NOT EXISTS scheduled_messages (
-                guild_id INTEGER,
-                message_id INTEGER,
-                name TEXT,
-                channel_id INTEGER,
-                message_content TEXT,
-                frequency_seconds INTEGER,
-                next_send_time REAL,
-                is_active INTEGER DEFAULT 1,
-                started_at REAL,
-                response_type TEXT DEFAULT 'text',
-                embed_content TEXT,
-                embed_data TEXT,
-                PRIMARY KEY (guild_id, message_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_sm_active ON scheduled_messages(is_active, next_send_time);
-
-            CREATE TABLE IF NOT EXISTS user_notes (
-                user_id INTEGER,
-                note_name TEXT,
-                note_content TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (user_id, note_name)
-            );
-            CREATE INDEX IF NOT EXISTS idx_user_notes_user_id ON user_notes (user_id);
-
-            CREATE TABLE IF NOT EXISTS member_tracker (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER,
-                is_active INTEGER DEFAULT 0,
-                member_goal INTEGER,
-                custom_format TEXT,
-                last_member_count INTEGER,
-                color INTEGER,
-                exclude_bots INTEGER DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS leave_settings (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER,
-                is_enabled INTEGER DEFAULT 0,
-                show_text INTEGER DEFAULT 1,
-                custom_message TEXT,
-                custom_line1 TEXT,
-                custom_line2 TEXT,
-                show_image INTEGER DEFAULT 1,
-                image_url TEXT,
-                local_image_path TEXT,
-                image_line1 TEXT,
-                image_line2 TEXT,
-                embed_color TEXT,
-                text_bg_opacity TEXT DEFAULT 'none',
-                text_border TEXT DEFAULT 'none'
-            );
-
-            CREATE TABLE IF NOT EXISTS giveaways (
-                guild_id INTEGER,
-                giveaway_id INTEGER,
-                channel_id INTEGER,
-                message_id INTEGER,
-                prize TEXT,
-                winners_count INTEGER,
-                end_time INTEGER,
-                host_id INTEGER,
-                required_roles TEXT,
-                req_behaviour INTEGER,
-                blacklisted_roles TEXT,
-                extra_entry_roles TEXT,
-                winner_role_id TEXT,
-                image_url TEXT,
-                thumbnail_url TEXT,
-                color TEXT,
-                ended INTEGER DEFAULT 0,
-                PRIMARY KEY (guild_id, giveaway_id)
-            );
-            CREATE TABLE IF NOT EXISTS giveaway_participants (
-                guild_id INTEGER,
-                giveaway_id INTEGER,
-                user_id INTEGER,
-                PRIMARY KEY (guild_id, giveaway_id, user_id)
-            );
-            CREATE TABLE IF NOT EXISTS giveaway_winners (
-                giveaway_id INTEGER,
-                user_id INTEGER,
-                PRIMARY KEY (giveaway_id, user_id)
-            );
-            CREATE TABLE IF NOT EXISTS templates (
-                template_id TEXT PRIMARY KEY,
-                creator_id INTEGER,
-                creation_guild_id INTEGER,
-                prize TEXT,
-                winners INTEGER,
-                duration TEXT,
-                channel_id INTEGER,
-                host_id INTEGER,
-                required_roles TEXT,
-                req_behaviour INTEGER,
-                blacklisted_roles TEXT,
-                extra_entries TEXT,
-                winner_role_id TEXT,
-                image TEXT,
-                thumbnail TEXT,
-                color TEXT,
-                usage_count INTEGER DEFAULT 0,
-                is_published INTEGER DEFAULT 0,
-                review_status TEXT DEFAULT 'none'
-            );
-            CREATE TABLE IF NOT EXISTS review_config (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS haiku_settings (
-                guild_id INTEGER PRIMARY KEY,
-                is_enabled INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS haiku_words (
-                word TEXT PRIMARY KEY,
-                syllables INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS enabled_guilds (
-                guild_id INTEGER PRIMARY KEY
-            );
-
-            CREATE TABLE IF NOT EXISTS embeds (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                name TEXT,
-                content TEXT,
-                title TEXT,
-                description TEXT,
-                color TEXT,
-                url TEXT,
-                footer_text TEXT,
-                footer_icon_url TEXT,
-                author_name TEXT,
-                author_icon_url TEXT,
-                thumbnail_url TEXT,
-                image_url TEXT,
-                timestamp_enabled INTEGER DEFAULT 0,
-                created_by INTEGER,
-                created_at INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS guild_inviters (
-                guild_id INTEGER PRIMARY KEY,
-                inviter_user_id INTEGER,
-                guild_name TEXT,
-                joined_at INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS removal_feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                guild_name TEXT,
-                responder_user_id INTEGER,
-                reason TEXT,
-                other_text TEXT,
-                responded_at INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS export_queue (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                requester_user_id INTEGER NOT NULL,
-                scope TEXT NOT NULL,
-                subject_user_id INTEGER,
-                guild_id INTEGER,
-                feature_id TEXT,
-                guild_ids_json TEXT,
-                status TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                process_after INTEGER NOT NULL,
-                started_at INTEGER,
-                completed_at INTEGER,
-                error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS export_rate_limits (
-                requester_user_id INTEGER NOT NULL,
-                scope TEXT NOT NULL,
-                guild_id INTEGER,
-                last_export_at INTEGER NOT NULL,
-                PRIMARY KEY (requester_user_id, scope, guild_id)
-            );
-            CREATE TABLE IF NOT EXISTS monitor_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                feature_id TEXT,
-                action TEXT,
-                detail TEXT,
-                created_at INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS usage_daily (
-                date TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                guild_id INTEGER,
-                feature_id TEXT NOT NULL,
-                command_name TEXT,
-                count INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY (date, user_id, guild_id, feature_id, command_name)
-            );
-            CREATE TABLE IF NOT EXISTS guild_removal_schedule (
-                guild_id INTEGER PRIMARY KEY,
-                guild_name TEXT,
-                removed_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS banned_users (
-                user_id INTEGER PRIMARY KEY,
-                reason TEXT
-            );
-            CREATE TABLE IF NOT EXISTS banned_guilds (
-                guild_id INTEGER PRIMARY KEY,
-                reason TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS autoresponses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER,
-                trigger TEXT,
-                response_type TEXT,
-                response_text TEXT,
-                embed_content TEXT,
-                embed_data TEXT,
-                channels TEXT,
-                match_mode TEXT,
-                fuzzy_threshold INTEGER DEFAULT 75,
-                case_sensitive INTEGER DEFAULT 0,
-                created_by INTEGER,
-                created_at INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS autoreact_panels (
-                guild_id INTEGER,
-                panel_id INTEGER,
-                name TEXT,
-                emoji TEXT,
-                channel_id INTEGER,
-                is_active INTEGER DEFAULT 0,
-                member_whitelist INTEGER DEFAULT 0,
-                image_only_mode INTEGER DEFAULT 0,
-                started_at REAL,
-                PRIMARY KEY (guild_id, panel_id)
-            );
-            CREATE TABLE IF NOT EXISTS autoreact_whitelist (
-                guild_id INTEGER,
-                panel_id INTEGER,
-                user_id INTEGER,
-                PRIMARY KEY (guild_id, panel_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS autopublish_channels (
-                channel_id INTEGER PRIMARY KEY,
-                guild_id INTEGER
-            );
-
-            CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                read_count INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS alert_reads (
-                alert_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                position INTEGER NOT NULL,
-                PRIMARY KEY (alert_id, user_id)
-            );
-            CREATE TABLE IF NOT EXISTS alert_reminded (
-                alert_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                PRIMARY KEY (alert_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS afk_users (
-                user_id INTEGER PRIMARY KEY,
-                status TEXT,
-                is_global INTEGER DEFAULT 1,
-                role_id INTEGER,
-                save_missed_pings INTEGER DEFAULT 1,
-                started_at INTEGER NOT NULL,
-                buffer_until INTEGER NOT NULL,
-                origin_guild_id INTEGER,
-                old_nick TEXT
-            );
-            CREATE TABLE IF NOT EXISTS missed_pings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                author_id INTEGER NOT NULL,
-                guild_id INTEGER,
-                channel_id INTEGER,
-                message_id INTEGER,
-                content TEXT,
-                timestamp INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS return_notifications (
-                afk_user_id INTEGER NOT NULL,
-                observer_id INTEGER NOT NULL,
-                PRIMARY KEY (afk_user_id, observer_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_missed_pings_user_id ON missed_pings (user_id, timestamp);
-
-            CREATE TABLE IF NOT EXISTS serversettings (
-                guild_id INTEGER NOT NULL PRIMARY KEY,
-                symbol_filter INTEGER DEFAULT 0,
-                profanity_filter INTEGER DEFAULT 0,
-                placeholder TEXT DEFAULT 'Change your nickname',
-                last_scan INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS profanity (
-                word TEXT NOT NULL PRIMARY KEY
-            );
-            CREATE TABLE IF NOT EXISTS verified (
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                PRIMARY KEY (guild_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS log_channels (
-                guild_id INTEGER PRIMARY KEY,
-                channel_id INTEGER
-            );
-        """
-
-        async with self._lock:
-
-            def _schema():
-                cursor = self.conn.cursor()
-                if hasattr(self.conn, "executescript"):
-                    self.conn.executescript(schema_sql)
-                else:
-                    cursor.executescript(schema_sql)
-                self.conn.commit()
-                cursor.close()
-
-            await asyncio.to_thread(_schema)
-
+        """Ensure database schema is initialised from schema.sql."""
+        sql = await asyncio.to_thread(SCHEMA_PATH.read_text, encoding="utf-8")
+        await self.execute_schema(sql)
         await self.push()
         self._ready.set()
 
@@ -618,31 +221,31 @@ class DatabaseManager:
         """Convert tuple SQL result rows into dictionary maps."""
         return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
 
-    async def execute(self, sql: str, params: tuple = ()) -> Any:
-        await self.wait_ready()
-
-        async with self._lock:
-
-            def _exec():
-                is_write = sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
-                cursor = self.conn.cursor()
-                if is_write:
-                    try:
-                        cursor.execute("BEGIN CONCURRENT;")
-                    except Exception:
-                        pass
-
+    async def _execute_on_conn(
+        self,
+        conn,
+        sql: str,
+        params: tuple = (),
+        is_write: bool = False,
+        in_transaction: bool = False,
+    ) -> Any:
+        def _exec():
+            cursor = conn.cursor()
+            if is_write and not in_transaction:
                 try:
-                    cursor.execute(sql, params)
-                except Exception:
-                    if is_write:
-                        try:
-                            self.conn.rollback()
-                        except Exception:
-                            pass
-                    cursor.close()
+                    cursor.execute("BEGIN CONCURRENT;")
+                except Exception as exc:
+                    err_str = str(exc).lower()
+                    if "mvcc" in err_str or "not supported" in err_str:
+                        logger.error(
+                            "BEGIN CONCURRENT failed due to unsupported MVCC configuration: %s", exc
+                        )
+                        raise
+                    logger.warning("BEGIN CONCURRENT failed: %s", exc)
                     raise
 
+            try:
+                cursor.execute(sql, params)
                 if cursor.description:
                     rows = cursor.fetchall()
                     cols = [col[0] for col in cursor.description]
@@ -650,71 +253,196 @@ class DatabaseManager:
                     cursor.close()
                     return res
 
-                self.conn.commit()
+                if not in_transaction:
+                    conn.commit()
                 rowcount = cursor.rowcount
                 cursor.close()
                 return rowcount
+            except Exception:
+                if is_write or in_transaction:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                cursor.close()
+                raise
 
-            return await asyncio.to_thread(_exec)
+        return await asyncio.to_thread(_exec)
+
+    async def _execmany_on_conn(
+        self, conn, sql: str, seq_of_params: list, in_transaction: bool = False
+    ) -> int:
+        def _execmany():
+            cursor = conn.cursor()
+            if not in_transaction:
+                try:
+                    cursor.execute("BEGIN CONCURRENT;")
+                except Exception as exc:
+                    err_str = str(exc).lower()
+                    if "mvcc" in err_str or "not supported" in err_str:
+                        logger.error("BEGIN CONCURRENT failed in executemany: %s", exc)
+                        raise
+                    logger.warning("BEGIN CONCURRENT failed in executemany: %s", exc)
+                    raise
+
+            try:
+                cursor.executemany(sql, seq_of_params)
+                if not in_transaction:
+                    conn.commit()
+                rowcount = cursor.rowcount
+                cursor.close()
+                return rowcount
+            except Exception:
+                if not in_transaction:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                cursor.close()
+                raise
+
+        return await asyncio.to_thread(_execmany)
+
+    async def execute(self, sql: str, params: tuple = ()) -> Any:
+        await self.wait_ready()
+        conn = await self._pool.get()
+        try:
+            return await self._execute_on_conn(conn, sql, params, is_write=False)
+        finally:
+            await self._pool.put(conn)
 
     async def execute_write(self, sql: str, params: tuple = ()) -> int:
-        return await self.execute(sql, params)
+        await self.wait_ready()
+        async with self._write_semaphore:
+            conn = await self._pool.get()
+            delay = 0.01
+            try:
+                for attempt in range(3):
+                    try:
+                        return await self._execute_on_conn(conn, sql, params, is_write=True)
+                    except Exception as exc:
+                        err_msg = str(exc).lower()
+                        if ("conflict" in err_msg or "busy" in err_msg) and attempt < 2:
+                            self.conflict_count += 1
+                            logger.warning(
+                                "Write-write conflict detected in execute_write (attempt %d/3), retrying: %s",
+                                attempt + 1,
+                                exc,
+                            )
+                            await asyncio.sleep(delay + random.uniform(0.01, 0.05 * (attempt + 1)))
+                            delay = min(0.5, delay * 2)
+                            continue
+                        raise
+            finally:
+                await self._pool.put(conn)
 
     async def executemany(self, sql: str, seq_of_params: list) -> int:
         await self.wait_ready()
-        async with self._lock:
-
-            def _execmany():
-                cursor = self.conn.cursor()
-                try:
-                    cursor.execute("BEGIN CONCURRENT;")
-                except Exception:
-                    pass
-
-                try:
-                    cursor.executemany(sql, seq_of_params)
-                except Exception:
+        async with self._bulk_semaphore:
+            conn = await self._pool.get()
+            delay = 0.01
+            try:
+                for attempt in range(3):
                     try:
-                        self.conn.rollback()
-                    except Exception:
-                        pass
-                    cursor.close()
-                    raise
-
-                self.conn.commit()
-                rowcount = cursor.rowcount
-                cursor.close()
-                return rowcount
-
-            return await asyncio.to_thread(_execmany)
+                        return await self._execmany_on_conn(conn, sql, seq_of_params)
+                    except Exception as exc:
+                        err_msg = str(exc).lower()
+                        if ("conflict" in err_msg or "busy" in err_msg) and attempt < 2:
+                            self.conflict_count += 1
+                            logger.warning(
+                                "Write-write conflict detected in executemany (attempt %d/3), retrying: %s",
+                                attempt + 1,
+                                exc,
+                            )
+                            await asyncio.sleep(delay + random.uniform(0.01, 0.05 * (attempt + 1)))
+                            delay = min(0.5, delay * 2)
+                            continue
+                        raise
+            finally:
+                await self._pool.put(conn)
 
     async def commit(self):
+        logger.warning(
+            "DatabaseManager.commit() called on pool level; prefer transaction() or connection-scoped commits."
+        )
         await self.wait_ready()
-        async with self._lock:
-            await asyncio.to_thread(self.conn.commit)
+        conn = await self._pool.get()
+        try:
+            await asyncio.to_thread(conn.commit)
+        finally:
+            await self._pool.put(conn)
+
+    @asynccontextmanager
+    async def transaction(self):
+        """Async context manager pinning a dedicated pooled connection for an atomic transaction block."""
+        await self.wait_ready()
+        async with self._bulk_semaphore:
+            conn = await self._pool.get()
+            delay = 0.01
+            try:
+                for attempt in range(3):
+                    try:
+
+                        def _begin():
+                            cursor = conn.cursor()
+                            cursor.execute("BEGIN CONCURRENT;")
+                            cursor.close()
+
+                        await asyncio.to_thread(_begin)
+
+                        proxy = AsyncConnectionProxy(self, conn, in_transaction=True)
+                        yield proxy
+                        await asyncio.to_thread(conn.commit)
+                        break
+                    except Exception as exc:
+                        try:
+                            await asyncio.to_thread(conn.rollback)
+                        except Exception:
+                            pass
+
+                        err_msg = str(exc).lower()
+                        if ("conflict" in err_msg or "busy" in err_msg) and attempt < 2:
+                            self.conflict_count += 1
+                            logger.warning(
+                                "Write-write conflict detected in transaction (attempt %d/3), retrying: %s",
+                                attempt + 1,
+                                exc,
+                            )
+                            await asyncio.sleep(delay + random.uniform(0.01, 0.05 * (attempt + 1)))
+                            delay = min(0.5, delay * 2)
+                            continue
+                        raise
+            finally:
+                await self._pool.put(conn)
 
     @asynccontextmanager
     async def acquire_db(self):
-        """Yields an async proxy object. Eliminates reentrant lock deadlocks."""
+        """Yields an async proxy object utilizing a pooled connection."""
         await self.wait_ready()
-        yield AsyncConnectionProxy(self)
+        conn = await self._pool.get()
+        try:
+            yield AsyncConnectionProxy(self, conn)
+        finally:
+            await self._pool.put(conn)
 
     async def pull(self) -> bool:
         """Safely pulls remote DB changes from Turso Cloud with a non-blocking 10s network timeout."""
-        if self.sync_url and self.conn and hasattr(self.conn, "pull"):
+        if self.sync_url and self._pool and not self._pool.empty():
+            conn = await self._pool.get()
             try:
-                return await asyncio.wait_for(asyncio.to_thread(self.conn.pull), timeout=10.0)
-            except Exception as exc:
-                logger.warning("Database pull failed: %s", exc)
+                return await self._pull_conn(conn)
+            finally:
+                await self._pool.put(conn)
         return False
 
     async def push(self):
         """Safely pushes local DB commits to Turso Cloud with a non-blocking 10s network timeout."""
-        if self.sync_url and self.conn and hasattr(self.conn, "push"):
+        if self.sync_url and self._pool and not self._pool.empty():
+            conn = await self._pool.get()
             try:
-                await asyncio.wait_for(asyncio.to_thread(self.conn.push), timeout=10.0)
-            except Exception as exc:
-                logger.warning("Database push failed: %s", exc)
+                await self._push_conn(conn)
+            finally:
+                await self._pool.put(conn)
 
     async def start_periodic_sync(self, interval: float = 300.0):
         """Background loop pulling remote changes and pushing local changes periodically."""
@@ -725,14 +453,24 @@ class DatabaseManager:
                 await self.push()
             except asyncio.CancelledError:
                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error("Periodic sync task encountered error: %s", exc, exc_info=True)
 
     async def close(self):
-        if self.conn:
+        if self._pool:
             async with self._lock:
-                if self.sync_url:
-                    await self.push()
-                await asyncio.to_thread(self.conn.close)
-                self.conn = None
+                if self.sync_url and not self._pool.empty():
+                    conn = await self._pool.get()
+                    try:
+                        await self._push_conn(conn)
+                    finally:
+                        await self._pool.put(conn)
+
+                while not self._pool.empty():
+                    conn = await self._pool.get()
+                    try:
+                        await asyncio.to_thread(conn.close)
+                    except Exception:
+                        pass
+                self._pool = None
         self._ready.clear()
