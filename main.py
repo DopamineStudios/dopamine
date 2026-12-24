@@ -67,6 +67,8 @@ if __name__ == "__main__":
             await bot.db.connect()
             print("Ensuring database schema...", flush=True)
             await bot.db.ensure_schema()
+            print("Initialising central cache service...", flush=True)
+            await bot.cache_service.initialise_all()
             print("Starting periodic database sync...", flush=True)
             sync_task = asyncio.create_task(bot.db.start_periodic_sync(300.0))
             try:

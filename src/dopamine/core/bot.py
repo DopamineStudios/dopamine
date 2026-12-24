@@ -11,6 +11,7 @@ from dopamine.core.config import (
 )
 from dopamine.core.container import ServiceContainer
 from dopamine.db.manager import DatabaseManager
+from dopamine.services.cache_service import CentralCacheService
 from dopamine.services.emoji_service import EmojiService
 
 
@@ -52,4 +53,6 @@ def create_bot(db_path: str | None = None) -> DopamineBot:
         sync_url=TURSO_DATABASE_URL,
         auth_token=TURSO_AUTH_TOKEN,
     )
+    bot.cache_service = CentralCacheService(bot.db)
+    bot.container.register("cache_service", bot.cache_service)
     return bot
