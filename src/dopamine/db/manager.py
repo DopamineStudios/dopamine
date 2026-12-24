@@ -23,7 +23,7 @@ class AsyncConnectionProxy:
 
     async def execute(self, sql: str, params: tuple = ()) -> Any:
         return await self.db_manager._execute_on_conn(
-            self.conn, sql, params, is_write=False, in_transaction=self.in_transaction
+            self.conn, sql, params, is_write=None, in_transaction=self.in_transaction
         )
 
     async def executemany(self, sql: str, seq_of_params: list) -> int:
@@ -121,11 +121,14 @@ class DatabaseManager:
                 await self._pool.put(conn)
 
             # Pull remote changes using a pooled connection
-            conn = await self._pool.get()
             try:
-                await self._pull_conn(conn)
-            finally:
-                await self._pool.put(conn)
+                conn = await asyncio.wait_for(self._pool.get(), timeout=2.0)
+                try:
+                    await self._pull_conn(conn)
+                finally:
+                    await self._pool.put(conn)
+            except Exception as exc:
+                logger.warning("Initial database pull skipped or failed: %s", exc)
 
         await self.ensure_schema()
 
@@ -186,25 +189,36 @@ class DatabaseManager:
 
             await asyncio.to_thread(_exec_schema)
 
-            # Re-assert MVCC on pool connections or rebuild pool if pool exists
-            if self._pool is not None:
-                while not self._pool.empty():
-                    try:
-                        c = self._pool.get_nowait()
-                        await asyncio.to_thread(c.close)
-                    except Exception:
-                        pass
-                self._pool = asyncio.Queue()
-                for _ in range(self.pool_size):
-                    conn = await asyncio.to_thread(self._open_conn)
-                    cursor = conn.cursor()
-                    try:
-                        cursor.execute("PRAGMA journal_mode = mvcc;")
-                        cursor.execute("PRAGMA foreign_keys = ON;")
-                        conn.commit()
-                    finally:
-                        cursor.close()
-                    await self._pool.put(conn)
+            # Re-assert MVCC on pool connections safely without replacing the Queue instance
+            async with self._lock:
+                if self._pool is not None:
+                    conns = []
+                    while not self._pool.empty():
+                        try:
+                            conns.append(self._pool.get_nowait())
+                        except Exception:
+                            break
+                    for c in conns:
+                        try:
+                            await asyncio.to_thread(c.close)
+                        except Exception:
+                            pass
+
+                    for _ in range(self.pool_size):
+
+                        def _init_one():
+                            conn = self._open_conn()
+                            cursor = conn.cursor()
+                            try:
+                                cursor.execute("PRAGMA journal_mode = mvcc;")
+                                cursor.execute("PRAGMA foreign_keys = ON;")
+                                conn.commit()
+                            finally:
+                                cursor.close()
+                            return conn
+
+                        conn = await asyncio.to_thread(_init_one)
+                        await self._pool.put(conn)
 
     async def ensure_schema(self):
         """Ensure database schema is initialised from schema.sql."""
@@ -226,9 +240,12 @@ class DatabaseManager:
         conn,
         sql: str,
         params: tuple = (),
-        is_write: bool = False,
+        is_write: bool | None = None,
         in_transaction: bool = False,
     ) -> Any:
+        if is_write is None:
+            is_write = sql.strip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE"))
+
         def _exec():
             cursor = conn.cursor()
             if is_write and not in_transaction:
@@ -307,7 +324,7 @@ class DatabaseManager:
         await self.wait_ready()
         conn = await self._pool.get()
         try:
-            return await self._execute_on_conn(conn, sql, params, is_write=False)
+            return await self._execute_on_conn(conn, sql, params, is_write=None)
         finally:
             await self._pool.put(conn)
 
@@ -378,40 +395,24 @@ class DatabaseManager:
         await self.wait_ready()
         async with self._bulk_semaphore:
             conn = await self._pool.get()
-            delay = 0.01
             try:
-                for attempt in range(3):
-                    try:
 
-                        def _begin():
-                            cursor = conn.cursor()
-                            cursor.execute("BEGIN CONCURRENT;")
-                            cursor.close()
+                def _begin():
+                    cursor = conn.cursor()
+                    cursor.execute("BEGIN CONCURRENT;")
+                    cursor.close()
 
-                        await asyncio.to_thread(_begin)
+                await asyncio.to_thread(_begin)
 
-                        proxy = AsyncConnectionProxy(self, conn, in_transaction=True)
-                        yield proxy
-                        await asyncio.to_thread(conn.commit)
-                        break
-                    except Exception as exc:
-                        try:
-                            await asyncio.to_thread(conn.rollback)
-                        except Exception:
-                            pass
-
-                        err_msg = str(exc).lower()
-                        if ("conflict" in err_msg or "busy" in err_msg) and attempt < 2:
-                            self.conflict_count += 1
-                            logger.warning(
-                                "Write-write conflict detected in transaction (attempt %d/3), retrying: %s",
-                                attempt + 1,
-                                exc,
-                            )
-                            await asyncio.sleep(delay + random.uniform(0.01, 0.05 * (attempt + 1)))
-                            delay = min(0.5, delay * 2)
-                            continue
-                        raise
+                proxy = AsyncConnectionProxy(self, conn, in_transaction=True)
+                yield proxy
+                await asyncio.to_thread(conn.commit)
+            except Exception:
+                try:
+                    await asyncio.to_thread(conn.rollback)
+                except Exception:
+                    pass
+                raise
             finally:
                 await self._pool.put(conn)
 
@@ -427,8 +428,11 @@ class DatabaseManager:
 
     async def pull(self) -> bool:
         """Safely pulls remote DB changes from Turso Cloud with a non-blocking 10s network timeout."""
-        if self.sync_url and self._pool and not self._pool.empty():
-            conn = await self._pool.get()
+        if self.sync_url and self._pool:
+            try:
+                conn = await asyncio.wait_for(self._pool.get(), timeout=2.0)
+            except TimeoutError:
+                return False
             try:
                 return await self._pull_conn(conn)
             finally:
@@ -437,8 +441,11 @@ class DatabaseManager:
 
     async def push(self):
         """Safely pushes local DB commits to Turso Cloud with a non-blocking 10s network timeout."""
-        if self.sync_url and self._pool and not self._pool.empty():
-            conn = await self._pool.get()
+        if self.sync_url and self._pool:
+            try:
+                conn = await asyncio.wait_for(self._pool.get(), timeout=2.0)
+            except TimeoutError:
+                return
             try:
                 await self._push_conn(conn)
             finally:
@@ -457,20 +464,24 @@ class DatabaseManager:
                 logger.error("Periodic sync task encountered error: %s", exc, exc_info=True)
 
     async def close(self):
-        if self._pool:
-            async with self._lock:
-                if self.sync_url and not self._pool.empty():
-                    conn = await self._pool.get()
+        async with self._lock:
+            pool = self._pool
+            if pool is not None:
+                self._pool = None
+                if self.sync_url:
                     try:
-                        await self._push_conn(conn)
-                    finally:
-                        await self._pool.put(conn)
+                        conn = await asyncio.wait_for(pool.get(), timeout=2.0)
+                        try:
+                            await self._push_conn(conn)
+                        finally:
+                            await pool.put(conn)
+                    except Exception:
+                        pass
 
-                while not self._pool.empty():
-                    conn = await self._pool.get()
+                while not pool.empty():
                     try:
+                        conn = pool.get_nowait()
                         await asyncio.to_thread(conn.close)
                     except Exception:
                         pass
-                self._pool = None
         self._ready.clear()
