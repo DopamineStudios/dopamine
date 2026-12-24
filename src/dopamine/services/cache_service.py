@@ -69,6 +69,16 @@ class ModerationCacheManager(BaseCacheManager):
         except Exception as exc:
             logger.debug("Actions table not found or empty: %s", exc)
 
+        try:
+            rows = await self.db.execute("SELECT * FROM infractions")
+            for row in rows:
+                guild_id = row["guild_id"]
+                if guild_id not in self.infraction_cache:
+                    self.infraction_cache[guild_id] = []
+                self.infraction_cache[guild_id].append(dict(row))
+        except Exception as exc:
+            logger.debug("Infractions table not found or empty: %s", exc)
+
 
 class GiveawayCacheManager(BaseCacheManager):
     """Cache manager for giveaways, participants, winners, and template configurations."""
@@ -88,15 +98,15 @@ class GiveawayCacheManager(BaseCacheManager):
             rows = await self.db.execute("SELECT * FROM giveaways WHERE ended = 0")
             for row in rows:
                 data = dict(row)
-                giveaway_id = data.get("message_id") or data.get("giveaway_id")
-                if giveaway_id:
+                giveaway_id = data.get("giveaway_id")
+                if giveaway_id is not None:
                     self.giveaway_cache[giveaway_id] = data
                     self.participant_cache[giveaway_id] = set()
 
             if self.giveaway_cache:
                 placeholders = ", ".join(["?"] * len(self.giveaway_cache))
                 query = f"SELECT giveaway_id, user_id FROM giveaway_participants WHERE giveaway_id in ({placeholders})"
-                participant_rows = await self.db.execute(query, list(self.giveaway_cache.keys()))
+                participant_rows = await self.db.execute(query, tuple(self.giveaway_cache.keys()))
                 for row in participant_rows:
                     g_id = row["giveaway_id"]
                     u_id = row["user_id"]
@@ -332,6 +342,16 @@ class AfkCacheManager(BaseCacheManager):
         except Exception as exc:
             logger.debug("AFK users table not found or empty: %s", exc)
 
+        try:
+            rows = await self.db.execute("SELECT * FROM missed_pings ORDER BY timestamp ASC")
+            for row in rows:
+                user_id = row["user_id"]
+                if user_id not in self.missed_pings_cache:
+                    self.missed_pings_cache[user_id] = []
+                self.missed_pings_cache[user_id].append(dict(row))
+        except Exception as exc:
+            logger.debug("Missed pings table not found or empty: %s", exc)
+
 
 class AutoresponseCacheManager(BaseCacheManager):
     """Cache manager for autoresponses."""
@@ -387,7 +407,7 @@ class AutoreactCacheManager(BaseCacheManager):
     def __init__(self, db: Any) -> None:
         super().__init__(db)
         self.panel_cache: dict[tuple[int, int], dict[str, Any]] = {}
-        self.whitelist_cache: dict[int, set[int]] = {}
+        self.whitelist_cache: dict[tuple[int, int], set[int]] = {}
 
     async def initialise(self) -> None:
         self.panel_cache.clear()
@@ -398,6 +418,21 @@ class AutoreactCacheManager(BaseCacheManager):
                 self.panel_cache[(row["guild_id"], row["panel_id"])] = dict(row)
         except Exception as exc:
             logger.debug("Autoreact panels table not found or empty: %s", exc)
+
+        try:
+            rows = await self.db.execute(
+                "SELECT guild_id, panel_id, user_id FROM autoreact_whitelist"
+            )
+            for row in rows:
+                g_id = row["guild_id"]
+                p_id = row["panel_id"]
+                u_id = row["user_id"]
+                key = (g_id, p_id)
+                if key not in self.whitelist_cache:
+                    self.whitelist_cache[key] = set()
+                self.whitelist_cache[key].add(u_id)
+        except Exception as exc:
+            logger.debug("Autoreact whitelist table not found or empty: %s", exc)
 
 
 class SlowmodeCacheManager(BaseCacheManager):
@@ -444,7 +479,7 @@ class DiscordphoneCacheManager(BaseCacheManager):
         super().__init__(db)
         self.users_cache: dict[int, dict[str, Any]] = {}
         self.guilds_cache: dict[int, dict[str, Any]] = {}
-        self.settings_cache: dict[int, dict[str, Any]] = {}
+        self.settings_cache: dict[str, dict[str, Any]] = {}
 
     async def initialise(self) -> None:
         self.users_cache.clear()
@@ -456,6 +491,20 @@ class DiscordphoneCacheManager(BaseCacheManager):
                 self.users_cache[row["id"]] = dict(row)
         except Exception as exc:
             logger.debug("Discordphone users table not found or empty: %s", exc)
+
+        try:
+            rows = await self.db.execute("SELECT * FROM discordphone_guilds")
+            for row in rows:
+                self.guilds_cache[row["id"]] = dict(row)
+        except Exception as exc:
+            logger.debug("Discordphone guilds table not found or empty: %s", exc)
+
+        try:
+            rows = await self.db.execute("SELECT * FROM discordphone_settings")
+            for row in rows:
+                self.settings_cache[row["key"]] = dict(row)
+        except Exception as exc:
+            logger.debug("Discordphone settings table not found or empty: %s", exc)
 
 
 class EmbedCacheManager(BaseCacheManager):
@@ -523,6 +572,14 @@ class CentralCacheService:
         """Initialise all registered domain cache managers concurrently."""
         import asyncio
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(manager.initialise() for manager in self.managers), return_exceptions=True
         )
+        for manager, result in zip(self.managers, results):
+            if isinstance(result, Exception):
+                logger.error(
+                    "Failed to initialise %s: %s",
+                    type(manager).__name__,
+                    result,
+                    exc_info=result,
+                )

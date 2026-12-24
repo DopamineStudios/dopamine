@@ -22,6 +22,7 @@ class DopamineBot(BeaconAutoShardedBot):
         super().__init__(*args, **kwargs)
         self.container = ServiceContainer()
         self.db: DatabaseManager | None = None
+        self.cache_service: CentralCacheService | None = None
         self.emoji = EmojiService()
         self.back_emoji = (
             discord.PartialEmoji.from_str(self.emoji.back)
